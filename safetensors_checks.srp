@@ -1,0 +1,16 @@
+{
+    name: "safetensors_checks",
+    version: "0.1.0",
+    description: "Checks for the safetensors reader",
+    author: "Silver",
+    copyright: "Copyright 2026",
+    entry: "tests/safetensors_checks.sr",
+    sources: [
+        "tests/safetensors_checks.sr"
+    ],
+    imports: [
+        "deps/quantization.qs",
+        "safetensors.qs"
+    ],
+    output: "tests/output/safetensors_checks.exe"
+}

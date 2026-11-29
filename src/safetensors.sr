@@ -1,0 +1,603 @@
+mod export safetensors;
+
+import * from fileview;
+import * from numberformats;
+
+import { FormatException, ArgumentException, ArgumentOutOfRangeException, IOException } from exception;
+
+// Memory-mapped reader for the safetensors binary weight format.
+//
+// File layout:
+//   [0..8)                  uint64 little-endian header byte length (H)
+//   [8..8+H)                UTF-8 JSON header mapping tensor names to
+//                           { dtype, shape, data_offsets: [start, end] }
+//   [8+H..fileLength)       contiguous tensor payloads; offsets in the
+//                           header are relative to byte (8 + H)
+//
+// Parses the JSON header directly from a packed uint64 word buffer so every
+// byte read is O(1) even on multi-megabyte SDXL headers, and indexes tensor
+// names in an FNV-1a open-addressing hash table.
+
+const int safetensorsMaximumHeaderBytes = 67108864;
+const int safetensorsMaximumHeaderDepth = 32;
+
+public int tensorDtypeF32() << 0;
+public int tensorDtypeF16() << 1;
+public int tensorDtypeBF16() << 2;
+public int tensorDtypeI32() << 3;
+public int tensorDtypeI64() << 4;
+public int tensorDtypeU8() << 5;
+
+public int dtypeFromText(string name) {
+    if (name == "F32") {
+        return 0;
+    }
+    if (name == "F16") {
+        return 1;
+    }
+    if (name == "BF16") {
+        return 2;
+    }
+    if (name == "I32") {
+        return 3;
+    }
+    if (name == "I64") {
+        return 4;
+    }
+    if (name == "U8") {
+        return 5;
+    }
+    return -1;
+}
+
+public string dtypeName(int dtype) {
+    if (dtype == 0) { return "F32"; }
+    if (dtype == 1) { return "F16"; }
+    if (dtype == 2) { return "BF16"; }
+    if (dtype == 3) { return "I32"; }
+    if (dtype == 4) { return "I64"; }
+    if (dtype == 5) { return "U8"; }
+    return "UNKNOWN";
+}
+
+public int dtypeElementBytes(int dtype) {
+    if (dtype == 0) { return 4; }
+    if (dtype == 1) { return 2; }
+    if (dtype == 2) { return 2; }
+    if (dtype == 3) { return 4; }
+    if (dtype == 4) { return 8; }
+    if (dtype == 5) { return 1; }
+    return 0;
+}
+
+public class TensorEntry {
+    public prop string name;
+    public prop int dtype;
+    public prop int[] shape;
+    public prop int dataOffset;
+    public prop int byteLength;
+    public prop int elementCount;
+
+    construct(string name, int dtype, int[] shape, int dataOffset, int byteLength, int elementCount) {
+        this.name = name;
+        this.dtype = dtype;
+        this.shape = shape;
+        this.dataOffset = dataOffset;
+        this.byteLength = byteLength;
+        this.elementCount = elementCount;
+    }
+}
+
+private int headerByteAt(int[] words, int offset) {
+    return (words[offset >> 3] >> ((offset & 7) * 8)) & 255;
+}
+
+private string headerSliceString(int[] words, int start, int end) {
+    int len = end - start;
+    if (len <= 0) {
+        return "";
+    }
+    string text = " ".repeat(len);
+    for (int i = 0; i < len; i++) {
+        text[i] = headerByteAt(words, start + i);
+    }
+    return text;
+}
+
+private int skipHeaderWs(int[] words, int pos, int len) {
+    while (pos < len) {
+        int c = headerByteAt(words, pos);
+        if (c == 32 || c == 9 || c == 10 || c == 13) {
+            pos++;
+        } else {
+            break;
+        }
+    }
+    return pos;
+}
+
+private string readHeaderString(int[] words, int[] posRef, int len) {
+    int pos = skipHeaderWs(words, posRef[0], len);
+    if (pos >= len || headerByteAt(words, pos) != 34) {
+        throw new FormatException("safetensors header expected string at byte " + pos);
+    }
+    pos++;
+    int start = pos;
+    bool hasEscape = false;
+    while (pos < len) {
+        int c = headerByteAt(words, pos);
+        if (c == 34) {
+            posRef[0] = pos + 1;
+            if (!hasEscape) {
+                return headerSliceString(words, start, pos);
+            }
+            // Decode escaped string.
+            string[] parts = [];
+            int p = start;
+            int run = p;
+            while (p < pos) {
+                int ch = headerByteAt(words, p);
+                if (ch != 92) {
+                    p++;
+                    continue;
+                }
+                if (p > run) {
+                    parts.add(headerSliceString(words, run, p));
+                }
+                p++;
+                if (p >= pos) {
+                    break;
+                }
+                int esc = headerByteAt(words, p);
+                p++;
+                if (esc == 34) { parts.add("\""); }
+                else if (esc == 92) { parts.add("\\"); }
+                else if (esc == 47) { parts.add("/"); }
+                else if (esc == 110) { parts.add("\n"); }
+                else if (esc == 114) { parts.add("\r"); }
+                else if (esc == 116) { parts.add("\t"); }
+                else { parts.add((string)char(esc)); }
+                run = p;
+            }
+            if (pos > run) {
+                parts.add(headerSliceString(words, run, pos));
+            }
+            return parts.join("");
+        }
+        if (c == 92) {
+            hasEscape = true;
+            pos += 2;
+            continue;
+        }
+        pos++;
+    }
+    throw new FormatException("safetensors header unterminated string");
+}
+
+private int readHeaderUint(int[] words, int[] posRef, int len) {
+    int pos = skipHeaderWs(words, posRef[0], len);
+    int start = pos;
+    int val = 0;
+    while (pos < len) {
+        int c = headerByteAt(words, pos);
+        if (c < 48 || c > 57) {
+            break;
+        }
+        val = val * 10 + (c - 48);
+        pos++;
+    }
+    if (pos == start) {
+        throw new FormatException("safetensors header expected unsigned integer at byte " + pos);
+    }
+    posRef[0] = pos;
+    return val;
+}
+
+private void skipHeaderValue(int[] words, int[] posRef, int len, int depth) {
+    if (depth > safetensorsMaximumHeaderDepth) {
+        throw new FormatException("safetensors header nesting exceeds limit");
+    }
+    int pos = skipHeaderWs(words, posRef[0], len);
+    if (pos >= len) {
+        throw new FormatException("safetensors header unexpected end");
+    }
+    int c = headerByteAt(words, pos);
+    if (c == 34) {
+        pos++;
+        while (pos < len) {
+            int ch = headerByteAt(words, pos);
+            if (ch == 92) {
+                pos += 2;
+                continue;
+            }
+            if (ch == 34) {
+                posRef[0] = pos + 1;
+                return;
+            }
+            pos++;
+        }
+        throw new FormatException("safetensors header unterminated string");
+    }
+    if (c == 123) {
+        pos++;
+        pos = skipHeaderWs(words, pos, len);
+        if (pos < len && headerByteAt(words, pos) == 125) {
+            posRef[0] = pos + 1;
+            return;
+        }
+        while (pos < len) {
+            posRef[0] = pos;
+            skipHeaderValue(words, posRef, len, depth + 1);
+            pos = skipHeaderWs(words, posRef[0], len);
+            if (pos >= len || headerByteAt(words, pos) != 58) {
+                throw new FormatException("safetensors header expected ':' at byte " + pos);
+            }
+            posRef[0] = pos + 1;
+            skipHeaderValue(words, posRef, len, depth + 1);
+            pos = skipHeaderWs(words, posRef[0], len);
+            if (pos < len && headerByteAt(words, pos) == 44) {
+                pos++;
+                continue;
+            }
+            if (pos < len && headerByteAt(words, pos) == 125) {
+                posRef[0] = pos + 1;
+                return;
+            }
+            throw new FormatException("safetensors header expected ',' or '}' at byte " + pos);
+        }
+        throw new FormatException("safetensors header unterminated object");
+    }
+    if (c == 91) {
+        pos++;
+        pos = skipHeaderWs(words, pos, len);
+        if (pos < len && headerByteAt(words, pos) == 93) {
+            posRef[0] = pos + 1;
+            return;
+        }
+        while (pos < len) {
+            posRef[0] = pos;
+            skipHeaderValue(words, posRef, len, depth + 1);
+            pos = skipHeaderWs(words, posRef[0], len);
+            if (pos < len && headerByteAt(words, pos) == 44) {
+                pos++;
+                continue;
+            }
+            if (pos < len && headerByteAt(words, pos) == 93) {
+                posRef[0] = pos + 1;
+                return;
+            }
+            throw new FormatException("safetensors header expected ',' or ']' at byte " + pos);
+        }
+        throw new FormatException("safetensors header unterminated array");
+    }
+    // Primitive (number, true, false, null).
+    while (pos < len) {
+        int ch = headerByteAt(words, pos);
+        if (ch == 44 || ch == 125 || ch == 93 || ch == 32 || ch == 9 || ch == 10 || ch == 13) {
+            break;
+        }
+        pos++;
+    }
+    posRef[0] = pos;
+}
+
+private int[] readHeaderUintArray(int[] words, int[] posRef, int len) {
+    int pos = skipHeaderWs(words, posRef[0], len);
+    if (pos >= len || headerByteAt(words, pos) != 91) {
+        throw new FormatException("safetensors header expected '[' at byte " + pos);
+    }
+    pos = skipHeaderWs(words, pos + 1, len);
+    int[] items = [];
+    if (pos < len && headerByteAt(words, pos) == 93) {
+        posRef[0] = pos + 1;
+        return items;
+    }
+    while (pos < len) {
+        posRef[0] = pos;
+        items.add(readHeaderUint(words, posRef, len));
+        pos = skipHeaderWs(words, posRef[0], len);
+        if (pos < len && headerByteAt(words, pos) == 44) {
+            pos++;
+            continue;
+        }
+        if (pos < len && headerByteAt(words, pos) == 93) {
+            posRef[0] = pos + 1;
+            return items;
+        }
+        throw new FormatException("safetensors header expected ',' or ']' at byte " + pos);
+    }
+    throw new FormatException("safetensors header unterminated integer array");
+}
+
+private int hashName(string text) {
+    int h = 2166136261;
+    for (int i = 0; i < text.length; i++) {
+        h = (h ^ (int(text[i]) & 255)) * 16777619;
+        h = h & 2147483647;
+    }
+    return h;
+}
+
+public class SafeTensorsFile {
+    private prop FileView mappedView;
+    private prop string sourcePath;
+    private prop int payloadStart;
+    private prop TensorEntry[] entries;
+    private prop int[] hashSlots;
+    private prop int hashMask;
+
+    construct {
+        this.mappedView = new FileView();
+        this.sourcePath = "";
+        this.payloadStart = 0;
+        this.entries = [];
+        this.hashSlots = [];
+        this.hashMask = 0;
+    }
+
+    private void rebuildHashTable() {
+        int cap = 16;
+        while (cap < this.entries.length * 2 + 8) {
+            cap = cap * 2;
+        }
+        this.hashSlots = new int[cap];
+        this.hashMask = cap - 1;
+        for (int i = 0; i < cap; i++) {
+            this.hashSlots[i] = -1;
+        }
+        for (int i = 0; i < this.entries.length; i++) {
+            int slot = hashName(this.entries[i].name) & this.hashMask;
+            while (this.hashSlots[slot] >= 0) {
+                slot = (slot + 1) & this.hashMask;
+            }
+            this.hashSlots[slot] = i;
+        }
+    }
+
+    public static SafeTensorsFile openArchive(string filePath) {
+        FileView view = openView(filePath);
+        int totalLength = view.length();
+        if (totalLength < 8) {
+            view.close();
+            throw new FormatException("safetensors file '" + filePath + "' is shorter than 8 bytes");
+        }
+        int[] lenBuf = new int[1];
+        view.copyInto(0, lenBuf, 0, 8);
+        int headerLength = lenBuf[0];
+        if (headerLength <= 0 || headerLength > safetensorsMaximumHeaderBytes) {
+            view.close();
+            throw new FormatException("safetensors header length " + headerLength + " is out of allowed bounds");
+        }
+        if (8 + headerLength > totalLength) {
+            view.close();
+            throw new FormatException("safetensors header length " + headerLength + " exceeds file size " + totalLength);
+        }
+        int wordCount = (headerLength + 7) / 8;
+        int[] headerBuf = new int[wordCount];
+        view.copyInto(8, headerBuf, 0, headerLength);
+
+        SafeTensorsFile file = new SafeTensorsFile();
+        file.mappedView = view;
+        file.sourcePath = filePath;
+        file.payloadStart = 8 + headerLength;
+        int payloadAvailable = totalLength - file.payloadStart;
+
+        int[] posRef = [0];
+        int pos = skipHeaderWs(headerBuf, 0, headerLength);
+        if (pos >= headerLength || headerByteAt(headerBuf, pos) != 123) {
+            view.close();
+            throw new FormatException("safetensors header must be a JSON object");
+        }
+        pos = skipHeaderWs(headerBuf, pos + 1, headerLength);
+        if (pos < headerLength && headerByteAt(headerBuf, pos) != 125) {
+            while (pos < headerLength) {
+                posRef[0] = pos;
+                string key = readHeaderString(headerBuf, posRef, headerLength);
+                pos = skipHeaderWs(headerBuf, posRef[0], headerLength);
+                if (pos >= headerLength || headerByteAt(headerBuf, pos) != 58) {
+                    view.close();
+                    throw new FormatException("safetensors header expected ':' after key '" + key + "'");
+                }
+                posRef[0] = pos + 1;
+
+                if (key == "__metadata__") {
+                    skipHeaderValue(headerBuf, posRef, headerLength, 1);
+                } else {
+                    int ePos = skipHeaderWs(headerBuf, posRef[0], headerLength);
+                    if (ePos >= headerLength || headerByteAt(headerBuf, ePos) != 123) {
+                        view.close();
+                        throw new FormatException("tensor entry '" + key + "' must be a JSON object");
+                    }
+                    ePos = skipHeaderWs(headerBuf, ePos + 1, headerLength);
+                    string dtypeText = "";
+                    int[] shape = [];
+                    bool hasShape = false;
+                    int[] offsets = [];
+                    bool hasOffsets = false;
+                    while (ePos < headerLength && headerByteAt(headerBuf, ePos) != 125) {
+                        posRef[0] = ePos;
+                        string field = readHeaderString(headerBuf, posRef, headerLength);
+                        ePos = skipHeaderWs(headerBuf, posRef[0], headerLength);
+                        if (ePos >= headerLength || headerByteAt(headerBuf, ePos) != 58) {
+                            view.close();
+                            throw new FormatException("tensor entry '" + key + "' expected ':'");
+                        }
+                        posRef[0] = ePos + 1;
+                        if (field == "dtype") {
+                            dtypeText = readHeaderString(headerBuf, posRef, headerLength);
+                        } else if (field == "shape") {
+                            shape = readHeaderUintArray(headerBuf, posRef, headerLength);
+                            hasShape = true;
+                        } else if (field == "data_offsets") {
+                            offsets = readHeaderUintArray(headerBuf, posRef, headerLength);
+                            hasOffsets = true;
+                        } else {
+                            skipHeaderValue(headerBuf, posRef, headerLength, 2);
+                        }
+                        ePos = skipHeaderWs(headerBuf, posRef[0], headerLength);
+                        if (ePos < headerLength && headerByteAt(headerBuf, ePos) == 44) {
+                            ePos = skipHeaderWs(headerBuf, ePos + 1, headerLength);
+                            continue;
+                        }
+                        if (ePos < headerLength && headerByteAt(headerBuf, ePos) == 125) {
+                            break;
+                        }
+                        view.close();
+                        throw new FormatException("tensor entry '" + key + "' expected ',' or '}'");
+                    }
+                    if (ePos >= headerLength || headerByteAt(headerBuf, ePos) != 125) {
+                        view.close();
+                        throw new FormatException("tensor entry '" + key + "' unterminated object");
+                    }
+                    posRef[0] = ePos + 1;
+
+                    int dtype = dtypeFromText(dtypeText);
+                    if (dtype < 0) {
+                        view.close();
+                        throw new FormatException("tensor '" + key + "' has unsupported dtype '" + dtypeText + "'");
+                    }
+                    if (!hasShape) {
+                        view.close();
+                        throw new FormatException("tensor '" + key + "' is missing shape array");
+                    }
+                    if (!hasOffsets || offsets.length != 2) {
+                        view.close();
+                        throw new FormatException("tensor '" + key + "' must have a two-element data_offsets array");
+                    }
+                    int elements = 1;
+                    for (int d = 0; d < shape.length; d++) {
+                        elements = elements * shape[d];
+                    }
+                    int start = offsets[0];
+                    int end = offsets[1];
+                    if (start < 0 || end < start || end > payloadAvailable) {
+                        view.close();
+                        throw new FormatException("tensor '" + key + "' has out-of-range byte offsets [" + start + ", " + end + "]");
+                    }
+                    int span = end - start;
+                    int expected = elements * dtypeElementBytes(dtype);
+                    if (span != expected) {
+                        view.close();
+                        throw new FormatException("tensor '" + key + "' byte span " + span + " does not match shape size " + expected);
+                    }
+                    file.entries.add(new TensorEntry(key, dtype, shape, file.payloadStart + start, span, elements));
+                }
+
+                pos = skipHeaderWs(headerBuf, posRef[0], headerLength);
+                if (pos < headerLength && headerByteAt(headerBuf, pos) == 44) {
+                    pos = skipHeaderWs(headerBuf, pos + 1, headerLength);
+                    continue;
+                }
+                if (pos < headerLength && headerByteAt(headerBuf, pos) == 125) {
+                    break;
+                }
+                view.close();
+                throw new FormatException("safetensors header expected ',' or '}' at byte " + pos);
+            }
+        }
+        file.rebuildHashTable();
+        return file;
+    }
+
+    public void close() {
+        this.mappedView.close();
+    }
+
+    public string filePath() {
+        return this.sourcePath;
+    }
+
+    public int fileLength() {
+        return this.mappedView.length();
+    }
+
+    public int dataStartOffset() {
+        return this.payloadStart;
+    }
+
+    public int tensorCount() {
+        return this.entries.length;
+    }
+
+    public TensorEntry tensorAt(int index) {
+        if (index < 0 || index >= this.entries.length) {
+            throw new ArgumentOutOfRangeException("tensor index " + index + " is outside 0.." + this.entries.length);
+        }
+        return this.entries[index];
+    }
+
+    public int findTensorIndex(string name) {
+        if (this.hashSlots.length == 0) {
+            return -1;
+        }
+        int slot = hashName(name) & this.hashMask;
+        while (true) {
+            int idx = this.hashSlots[slot];
+            if (idx < 0) {
+                return -1;
+            }
+            if (this.entries[idx].name == name) {
+                return idx;
+            }
+            slot = (slot + 1) & this.hashMask;
+        }
+        return -1;
+    }
+
+    public bool hasTensor(string name) {
+        return this.findTensorIndex(name) >= 0;
+    }
+
+    public TensorEntry requireTensor(string name) {
+        int index = this.findTensorIndex(name);
+        if (index < 0) {
+            throw new ArgumentException("checkpoint is missing required tensor '" + name + "'");
+        }
+        return this.entries[index];
+    }
+
+    public FileView fileView() {
+        return this.mappedView;
+    }
+
+    public float64[] readFloat64(string name) {
+        TensorEntry entry = this.requireTensor(name);
+        int count = entry.elementCount;
+        float64[] values = new float64[count];
+        if (count == 0) {
+            return values;
+        }
+        int wordCount = (entry.byteLength + 7) / 8;
+        int[] raw = new int[wordCount];
+        this.mappedView.copyInto(entry.dataOffset, raw, 0, entry.byteLength);
+        if (entry.dtype == 0) {
+            for (int index = 0; index < count; index++) {
+                int w = raw[index >> 1];
+                int bits = (w >> ((index & 1) * 32)) & 4294967295;
+                values[index] = singleToNumber(bits);
+            }
+            return values;
+        }
+        if (entry.dtype == 1) {
+            for (int index = 0; index < count; index++) {
+                int w = raw[index >> 2];
+                int bits = (w >> ((index & 3) * 16)) & 65535;
+                values[index] = halfToNumber(bits);
+            }
+            return values;
+        }
+        if (entry.dtype == 2) {
+            for (int index = 0; index < count; index++) {
+                int w = raw[index >> 2];
+                int bits = (w >> ((index & 3) * 16)) & 65535;
+                values[index] = brainHalfToNumber(bits);
+            }
+            return values;
+        }
+        throw new ArgumentException("tensor '" + name + "' dtype " + dtypeName(entry.dtype) + " cannot be decoded as floating-point");
+    }
+}
+
+public SafeTensorsFile openSafeTensors(string filePath) {
+    return SafeTensorsFile.openArchive(filePath);
+}

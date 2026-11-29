@@ -1,0 +1,16 @@
+{
+    name: "safetensors",
+    version: "0.1.0",
+    description: "Memory-mapped reader for binary safetensors weight archives",
+    author: "Silver",
+    copyright: "Copyright 2026",
+    type: "quicksilver",
+    entry: "src/safetensors.sr",
+    sources: [
+        "src"
+    ],
+    imports: [
+        "deps/quantization.qs"
+    ],
+    output: "safetensors.qs"
+}

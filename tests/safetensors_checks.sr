@@ -1,0 +1,46 @@
+import * from safetensors;
+import * from cli;
+
+void main() {
+    try {
+        runChecks();
+    } catch (Exception e) {
+        printline("ERR: " + e.message);
+    }
+}
+
+void runChecks() {
+    string[] args = cargs;
+    if (args.length < 2) {
+        printline("usage: safetensors_checks <file.safetensors>");
+        return;
+    }
+    string path = args[1];
+    SafeTensorsFile file = openSafeTensors(path);
+    int total = file.tensorCount();
+    printline("safetensors_checks OK tensors=" + total + " dataStart=" + file.dataStartOffset() + " fileBytes=" + file.fileLength());
+    int clipCount = 0;
+    int unetCount = 0;
+    int vaeCount = 0;
+    int otherCount = 0;
+    for (int index = 0; index < total; index++) {
+        TensorEntry entry = file.tensorAt(index);
+        if (entry.name.startsWith("cond_stage_model.")) {
+            clipCount++;
+        } else if (entry.name.startsWith("model.diffusion_model.")) {
+            unetCount++;
+        } else if (entry.name.startsWith("first_stage_model.")) {
+            vaeCount++;
+        } else {
+            otherCount++;
+        }
+    }
+    printline("groups: clip=" + clipCount + " unet=" + unetCount + " vae=" + vaeCount + " other=" + otherCount);
+    if (file.hasTensor("model.diffusion_model.input_blocks.0.0.weight")) {
+        TensorEntry e = file.requireTensor("model.diffusion_model.input_blocks.0.0.weight");
+        printline("conv_in: dtype=" + dtypeName(e.dtype) + " elements=" + e.elementCount + " bytes=" + e.byteLength);
+        float64[] vals = file.readFloat64("model.diffusion_model.input_blocks.0.0.bias");
+        printline("conv_in.bias len=" + vals.length + " v0=" + vals[0] + " v1=" + vals[1]);
+    }
+    file.close();
+}
