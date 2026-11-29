@@ -1,4 +1,4 @@
-# safetensors
+# Safetensors
 
 Memory-mapped reader for binary `.safetensors` weight archives.
 
